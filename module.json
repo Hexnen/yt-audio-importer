@@ -1,6 +1,6 @@
 {
   "id": "yt-audio-importer",
-  "title": "YouTube Audio Importer",
+  "title": "Moinen's YouTube Audio Importer",
   "description": "Import audio from YouTube straight into your Foundry assets and playlists (via a small local helper).",
   "version": "1.2.7",
   "compatibility": { "minimum": "13", "verified": "14" },
