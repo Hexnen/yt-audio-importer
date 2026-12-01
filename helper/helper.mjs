@@ -2,7 +2,7 @@
 // Downloads yt-dlp/ffmpeg into %LOCALAPPDATA%\yt-audio-helper on first use. Close the window to stop it.
 import http from "node:http";
 import { spawn, spawnSync } from "node:child_process";
-import { createWriteStream, existsSync, mkdirSync, readdirSync, renameSync, rmSync } from "node:fs";
+import { createWriteStream, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, basename, extname, sep } from "node:path";
@@ -25,24 +25,44 @@ process.on("unhandledRejection", e => log("unhandled: " + (e?.message ?? e)));
 process.on("uncaughtException", e => log("uncaught: " + (e?.message ?? e)));
 
 // ---------- dependencies ----------
-async function download(url, dest) {
+// B9 (downloads audit 2026-12-01): written to "<dest>.part" ("x.part.exe" for an exe) first, the byte count checked against Content-Length, then
+// `check` (e.g. "the exe starts") and only then renamed onto dest. An interrupted download never leaves a cut exe that
+// existsSync takes for a good one.
+async function download(url, dest, check = null) {
   log(`downloading ${url}`);
-  const r = await fetch(url, { redirect: "follow" });
-  if (!r.ok) throw new Error(`Download failed (${r.status}): ${url}`);
-  await pipeline(Readable.fromWeb(r.body), createWriteStream(dest));
+  const part = /\.exe$/i.test(dest) ? dest.replace(/\.exe$/i, ".part.exe") : `${dest}.part`;   // an exe keeps its extension so `check` can start it
+  rmSync(part, { force: true });
+  try {
+    const r = await fetch(url, { redirect: "follow" });
+    if (!r.ok) throw new Error(`Download failed (${r.status}): ${url}`);
+    await pipeline(Readable.fromWeb(r.body), createWriteStream(part));
+    const want = r.headers.get("content-encoding") ? 0 : Number(r.headers.get("content-length")) || 0, got = statSync(part).size;
+    if (!got || (want && got !== want)) throw new Error(`Download incomplete (${got} of ${want || "?"} bytes): ${url}`);
+    if (check && !(await check(part))) throw new Error(`Downloaded file does not work: ${url}`);
+    rmSync(dest, { force: true });
+    renameSync(part, dest);
+  } finally { rmSync(part, { force: true }); }
 }
+/** Run an exe -> its exit code (null when it could not start or timed out). */
 const run = (exe, args, timeout) => new Promise(resolve => {
   const p = spawn(exe, args, { windowsHide: true, stdio: "ignore" });
   const timer = setTimeout(() => p.kill(), timeout);
-  p.on("error", () => { clearTimeout(timer); resolve(); });
-  p.on("close", () => { clearTimeout(timer); resolve(); });
+  p.on("error", () => { clearTimeout(timer); resolve(null); });
+  p.on("close", code => { clearTimeout(timer); resolve(code); });
 });
+/** Does this yt-dlp start? (a cut or broken exe does not answer --version with exit 0) */
+const ytdlpWorks = async exe => (await run(exe, ["--version"], 60000)) === 0;
 const has = exe => spawnSync("where", [exe], { windowsHide: true }).status === 0;
 let ffmpegDir = null;
 
 async function ensureDeps() {
-  if (!existsSync(YTDLP)) await download(YTDLP_URL, YTDLP);
-  else { log("updating yt-dlp"); await run(YTDLP, ["-U"], 120000); } // YouTube breaks old versions often
+  if (existsSync(YTDLP) && !(await ytdlpWorks(YTDLP))) { log("yt-dlp does not start (cut download?), fetching it again"); rmSync(YTDLP, { force: true }); }
+  if (!existsSync(YTDLP)) await download(YTDLP_URL, YTDLP, ytdlpWorks);
+  else {
+    log("updating yt-dlp");
+    await run(YTDLP, ["-U"], 120000); // YouTube breaks old versions often
+    if (!(await ytdlpWorks(YTDLP))) { log("yt-dlp broken after -U, fetching it again"); rmSync(YTDLP, { force: true }); await download(YTDLP_URL, YTDLP, ytdlpWorks); }
+  }
   if (existsSync(join(BIN, "ffmpeg.exe"))) ffmpegDir = BIN;
   else if (has("ffmpeg") && has("ffprobe")) ffmpegDir = null;
   else {
