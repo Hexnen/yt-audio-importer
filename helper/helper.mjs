@@ -2,21 +2,18 @@
 // Downloads yt-dlp/ffmpeg into %LOCALAPPDATA%\yt-audio-helper on first use. Close the window to stop it.
 import http from "node:http";
 import { spawn, spawnSync } from "node:child_process";
-import { createWriteStream, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, basename, extname, sep } from "node:path";
 import { randomUUID } from "node:crypto";
-import { Readable } from "node:stream";
-import { pipeline } from "node:stream/promises";
 import { resolveYouTube, resolvePlaylist, parseSpotify } from "./yt-url.mjs";
+import { createYtdlp, download, PIN } from "./ytdlp.mjs";
 
 const VERSION = typeof __VERSION__ !== "undefined" ? __VERSION__ : "dev";
 const PORT = Number(process.env.YTA_PORT ?? 30077);
 const DIR = process.env.YTA_HOME ?? join(process.env.LOCALAPPDATA ?? tmpdir(), "yt-audio-helper");
 const BIN = join(DIR, "bin");
-const YTDLP = join(BIN, "yt-dlp.exe");
-const YTDLP_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
 const FFMPEG_URL = "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip";
 
 mkdirSync(BIN, { recursive: true });
@@ -25,49 +22,30 @@ process.on("unhandledRejection", e => log("unhandled: " + (e?.message ?? e)));
 process.on("uncaughtException", e => log("uncaught: " + (e?.message ?? e)));
 
 // ---------- dependencies ----------
-// B9 (downloads audit 2026-12-01): written to "<dest>.part" ("x.part.exe" for an exe) first, the byte count checked against Content-Length, then
-// `check` (e.g. "the exe starts") and only then renamed onto dest. An interrupted download never leaves a cut exe that
-// existsSync takes for a good one.
-async function download(url, dest, check = null) {
-  log(`downloading ${url}`);
-  const part = /\.exe$/i.test(dest) ? dest.replace(/\.exe$/i, ".part.exe") : `${dest}.part`;   // an exe keeps its extension so `check` can start it
-  rmSync(part, { force: true });
-  try {
-    const r = await fetch(url, { redirect: "follow" });
-    if (!r.ok) throw new Error(`Download failed (${r.status}): ${url}`);
-    await pipeline(Readable.fromWeb(r.body), createWriteStream(part));
-    const want = r.headers.get("content-encoding") ? 0 : Number(r.headers.get("content-length")) || 0, got = statSync(part).size;
-    if (!got || (want && got !== want)) throw new Error(`Download incomplete (${got} of ${want || "?"} bytes): ${url}`);
-    if (check && !(await check(part))) throw new Error(`Downloaded file does not work: ${url}`);
-    rmSync(dest, { force: true });
-    renameSync(part, dest);
-  } finally { rmSync(part, { force: true }); }
-}
-/** Run an exe -> its exit code (null when it could not start or timed out). */
-const run = (exe, args, timeout) => new Promise(resolve => {
-  const p = spawn(exe, args, { windowsHide: true, stdio: "ignore" });
-  const timer = setTimeout(() => p.kill(), timeout);
-  p.on("error", () => { clearTimeout(timer); resolve(null); });
-  p.on("close", code => { clearTimeout(timer); resolve(code); });
-});
-/** Does this yt-dlp start? (a cut or broken exe does not answer --version with exit 0) */
-const ytdlpWorks = async exe => (await run(exe, ["--version"], 60000)) === 0;
+// yt-dlp: pinned version + sha256, GM "Update yt-dlp" button, never `-U` (decision D7 = C, see ytdlp.mjs).
+// ffmpeg: still the rolling "latest" build, downloaded once (unchanged; pin plan in dev notes / D7 report).
+// B9: every download goes to "<dest>.part" first and is checked before it replaces anything (download() in ytdlp.mjs).
+/** YTA_GH_API / YTA_GH_DL: test mocks only. Must be loopback; anything else stops the helper (never a silent fall-back to GitHub). */
+const mockBase = name => {
+  const v = process.env[name];
+  if (!v) return undefined;
+  if (!/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/\S*)?$/i.test(v)) throw new Error(`${name} must be a loopback http:// URL (test mocks only)`);
+  return v.replace(/\/+$/, "");
+};
+const ytdlp = createYtdlp({ home: DIR, bin: BIN, api: mockBase("YTA_GH_API"), dl: mockBase("YTA_GH_DL"), log });
+const YTDLP = ytdlp.exe;
+let ytdlpInfo = null;   // { version, sha256, source, verified } of the yt-dlp in use
 const has = exe => spawnSync("where", [exe], { windowsHide: true }).status === 0;
 let ffmpegDir = null;
 
 async function ensureDeps() {
-  if (existsSync(YTDLP) && !(await ytdlpWorks(YTDLP))) { log("yt-dlp does not start (cut download?), fetching it again"); rmSync(YTDLP, { force: true }); }
-  if (!existsSync(YTDLP)) await download(YTDLP_URL, YTDLP, ytdlpWorks);
-  else {
-    log("updating yt-dlp");
-    await run(YTDLP, ["-U"], 120000); // YouTube breaks old versions often
-    if (!(await ytdlpWorks(YTDLP))) { log("yt-dlp broken after -U, fetching it again"); rmSync(YTDLP, { force: true }); await download(YTDLP_URL, YTDLP, ytdlpWorks); }
-  }
+  ytdlpInfo = await ytdlp.ensure();
+  log(`yt-dlp ${ytdlpInfo.version} (${ytdlpInfo.source}${ytdlpInfo.verified ? ", verified" : ", NOT verified"}; pinned ${PIN.version})`);
   if (existsSync(join(BIN, "ffmpeg.exe"))) ffmpegDir = BIN;
   else if (has("ffmpeg") && has("ffprobe")) ffmpegDir = null;
   else {
     const zip = join(DIR, "ffmpeg.zip"), tmp = join(DIR, "ffmpeg-x");
-    await download(FFMPEG_URL, zip);
+    await download(FFMPEG_URL, zip, { log });
     rmSync(tmp, { recursive: true, force: true });
     mkdirSync(tmp, { recursive: true });
     if (spawnSync(join(process.env.SystemRoot ?? "C:/Windows", "System32", "tar.exe"), ["-xf", zip, "-C", tmp], { windowsHide: true }).status !== 0) throw new Error("Could not unpack ffmpeg");
@@ -80,7 +58,33 @@ async function ensureDeps() {
   log("ready");
 }
 let deps = null;
-const ready = () => (deps ??= ensureDeps().catch(e => { deps = null; throw e; }));
+let updating = null;   // a running "Update yt-dlp": new jobs wait for it
+const ready = async () => {
+  while (updating) await updating.catch(() => {});
+  return (deps ??= ensureDeps().catch(e => { deps = null; throw e; }));
+};
+
+/** "Update yt-dlp" (GM button): refused while jobs run, so no import loses its exe mid-way. */
+async function updateYtdlp() {
+  if (updating) throw Object.assign(new Error("An update of yt-dlp is already running"), { status: 409 });
+  if ([...jobs.values()].some(j => j.last.stage !== "done" && j.last.stage !== "error")) {
+    throw Object.assign(new Error("Imports are running - update yt-dlp when they are done"), { status: 409 });
+  }
+  updating = (async () => {
+    await deps?.catch(() => {});   // let the start-up check finish first
+    log("updating yt-dlp to the latest release (GM button)");
+    return ytdlp.update();
+  })();
+  try {
+    const r = await updating;
+    if (r.updated || !ytdlpInfo?.verified) ytdlpInfo = { version: r.version, sha256: r.sha256, source: r.updated ? "update" : (ytdlp.readState()?.source ?? "update"), verified: true };
+    log(r.updated ? `yt-dlp updated ${r.previous ?? "?"} -> ${r.version}` : `yt-dlp ${r.version} is already the latest`);
+    return r;
+  } catch (e) {
+    log("yt-dlp update failed, the previous yt-dlp stays: " + e.message);
+    throw Object.assign(e, { status: 502 });
+  } finally { updating = null; }
+}
 ready().catch(e => log("setup failed: " + e.message));
 
 // ---------- Spotify (metadata only; the audio always comes from a matching YouTube video) ----------
@@ -272,6 +276,24 @@ const handle = async (req, res) => {
   if (u.pathname === "/" || u.pathname === "/health") {
     res.writeHead(200, { ...cors, "Content-Type": "application/json" });
     return res.end(JSON.stringify({ ok: true, name: "yt-audio-helper", version: VERSION }));
+  }
+
+  if (u.pathname === "/ytdlp" && req.method === "GET") {
+    res.writeHead(200, { ...cors, "Content-Type": "application/json" });
+    const st = ytdlp.readState();
+    return res.end(JSON.stringify({ version: ytdlpInfo?.version ?? st?.version ?? null, source: ytdlpInfo?.source ?? st?.source ?? null,
+      verified: ytdlpInfo?.verified ?? false, pinned: PIN.version, updating: !!updating }));
+  }
+
+  if (u.pathname === "/ytdlp/update" && req.method === "POST") {
+    try {
+      const r = await updateYtdlp();
+      res.writeHead(200, { ...cors, "Content-Type": "application/json" });
+      return res.end(JSON.stringify(r));
+    } catch (e) {
+      res.writeHead(e.status ?? 500, { ...cors, "Content-Type": "text/plain; charset=utf-8" });
+      return res.end(String(e.message ?? e));
+    }
   }
 
   if (u.pathname === "/playlist") {

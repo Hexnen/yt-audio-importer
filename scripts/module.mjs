@@ -191,7 +191,51 @@ class YtImporter extends ApplicationV2 {
       hs.innerHTML = c.state === "ok" ? `<i class="fa-solid fa-circle-check"></i> ${t("YTA.Helper.Ok", { v: foundry.utils.escapeHTML(c.version) })}`
         : c.state === "outdated" ? `<i class="fa-solid fa-triangle-exclamation"></i> ${t("YTA.Helper.Outdated", { found: foundry.utils.escapeHTML(c.version ?? "?"), need: HELPER_REQUIRED })} ${link}`
         : `<i class="fa-solid fa-circle-xmark"></i> ${t("YTA.Helper.Missing")} ${link}`;
+      if (c.state === "ok") this.#ytdlpRow(hs);
     });
+  }
+
+  /** yt-dlp version + "Update yt-dlp" (GM only; helper 1.3.0+, older helpers have no /ytdlp and show nothing). */
+  async #ytdlpRow(hs) {
+    if (!game.user.isGM) return;
+    const helper = game.settings.get(ID, "helperUrl").replace(/\/$/, "");
+    const info = await ytdlpStatus(helper);
+    if (!info || !hs.isConnected) return;
+    const row = document.createElement("span");
+    row.className = "yta-ytdlp";
+    const label = document.createElement("span");
+    const show = i => {
+      const how = i.source === "update" ? t("YTA.Ytdlp.Updated") : i.verified ? t("YTA.Ytdlp.Pinned") : t("YTA.Ytdlp.Unverified");
+      label.textContent = ` · ${t("YTA.Ytdlp.Status", { v: i.version ?? "?" })} (${how}) `;
+    };
+    show(info);
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "yta-ytdlp-update";
+    btn.dataset.tooltip = t("YTA.Ytdlp.UpdateHint");
+    btn.style.cssText = "display:inline-flex;width:auto;height:auto;line-height:1.4;padding:0 6px;font-size:11px;margin-left:2px";
+    btn.innerHTML = `<i class="fa-solid fa-arrows-rotate"></i> ${t("YTA.Ytdlp.Update")}`;
+    btn.disabled = info.updating || this.#busy;
+    btn.addEventListener("click", async () => {
+      if (this.#busy || btn.disabled) return;
+      btn.disabled = true;
+      btn.querySelector("i").classList.add("fa-spin");
+      const note = ui.notifications.info(t("YTA.Ytdlp.Updating"), { progress: true });
+      try {
+        const r = await updateYtdlp(helper);
+        ui.notifications.info(r.updated ? t("YTA.Ytdlp.Done", { from: r.previous ?? info.version ?? "?", to: r.version }) : t("YTA.Ytdlp.Same", { v: r.version }));
+        show({ version: r.version, source: r.updated ? "update" : info.source, verified: true });
+      } catch (err) {
+        ui.notifications.error(t("YTA.Ytdlp.Failed", { msg: err.message }));
+      } finally {
+        note?.update?.({ pct: 1 });
+        setTimeout(() => ui.notifications.remove?.(note), 500);
+        btn.querySelector("i").classList.remove("fa-spin");
+        btn.disabled = false;
+      }
+    });
+    row.append(label, btn);
+    hs.append(row);
   }
 
   async #run(form, mode) {
@@ -272,6 +316,25 @@ function detectLink(text) {
   const known = /[?&]v=[\w-]{11}/.test(s) || /youtu\.be\/[\w-]{11}/.test(s) || /\/(shorts|live|embed|v|e|vi|video|watch)\/[\w-]{11}/.test(s);
   const other = !list && /(^|\/\/|\.)(youtube\.com|youtube-nocookie\.com|youtu\.be)\/./i.test(s) && !/\/(channel|c|user|@)/i.test(s); // e.g. /clip/..., helper decides
   return { video: known || other, list };
+}
+
+/** yt-dlp state from the helper, or null (helper older than 1.3.0, or not reachable). */
+async function ytdlpStatus(helper) {
+  try {
+    const r = await fetch(`${helper}/ytdlp`);
+    if (!r.ok) return null;
+    const j = await r.json();
+    return j && typeof j === "object" && "pinned" in j ? { ...j, version: j.version == null ? null : String(j.version).slice(0, 40) } : null;
+  } catch { return null; }
+}
+
+/** Ask the helper to install the latest verified yt-dlp. Resolves { updated, version, previous }; throws with the helper's reason. */
+async function updateYtdlp(helper) {
+  let r;
+  try { r = await fetch(`${helper}/ytdlp/update`, { method: "POST" }); } catch { throw noHelper(helper); }
+  if (!r.ok) throw new Error((await r.text()).slice(0, 300) || `HTTP ${r.status}`);
+  const j = await r.json();
+  return { updated: !!j.updated, version: String(j.version).slice(0, 40), previous: j.previous == null ? null : String(j.previous).slice(0, 40) };
 }
 
 function noHelper(url) {
@@ -510,4 +573,7 @@ Hooks.on("getPlaylistContextOptions", (app, options) => {
   });
 });
 
-Hooks.once("ready", () => { game.modules.get(ID).api = { importAudio, importPlaylist, open: () => YtImporter.open() }; });
+Hooks.once("ready", () => { game.modules.get(ID).api = {
+  importAudio, importPlaylist, open: () => YtImporter.open(),
+  updateYtdlp: () => { if (!game.user.isGM) throw new Error("GM only"); return updateYtdlp(game.settings.get(ID, "helperUrl").replace(/\/$/, "")); }
+}; });
