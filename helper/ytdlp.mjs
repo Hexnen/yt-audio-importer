@@ -15,12 +15,9 @@ import { pipeline } from "node:stream/promises";
 /**
  * The pinned yt-dlp. `sha256` / `bytes` MUST be the official `yt-dlp.exe` asset of release `version`
  * (the "yt-dlp.exe" line of https://github.com/yt-dlp/yt-dlp/releases/download/<version>/SHA2-256SUMS).
- * PLACEHOLDER (2026-12-01): sha256/bytes are null because the official asset could not be proven without a download.
- * While they are null, the pinned install is checked against the SHA2-256SUMS of that same pinned release instead.
- * Candidate from this PC (NOT proven official): 2026.08.19, 17840399 bytes,
- * sha256 66674953fe251b89f4d08c5f0e35e0728679bd67ab3d7d05c0562af101dd3e7a - fill in only after comparing with the release SUMS.
+ * Verified 2026-12-01 against that release's SHA2-256SUMS (yt-dlp.exe line matched; 17840399 bytes).
  */
-export const PIN = Object.freeze({ version: "2026.08.19", sha256: null, bytes: null });
+export const PIN = Object.freeze({ version: "2026.08.19", sha256: "66674953fe251b89f4d08c5f0e35e0728679bd67ab3d7d05c0562af101dd3e7a", bytes: 17840399 });
 
 export const ASSET = "yt-dlp.exe";
 const HEX64 = /^[0-9a-f]{64}$/;
