@@ -109,6 +109,8 @@ function fetchWithProgress(url, onProgress) {
 
 class YtImporter extends ApplicationV2 {
   #busy = false;
+  /** Progress box and Cancel button of the running import: they move into a reopened window's form. */
+  #live = null;
   static DEFAULT_OPTIONS = {
     id: "yt-audio-importer",
     window: { title: "YTA.Title", icon: "fa-brands fa-youtube" },
@@ -165,6 +167,10 @@ class YtImporter extends ApplicationV2 {
   }
 
   _replaceHTML(result, content) {
+    if (this.#live) {   // closed and reopened mid-import: keep showing its progress, and keep it cancellable
+      result.querySelector(".yta-progress").replaceWith(this.#live.box);
+      result.querySelector(".yta-cancel").replaceWith(this.#live.cancelBtn);
+    }
     content.replaceChildren(result);
     const input = result.elements.url;
     const note = result.querySelector(".yta-detect");
@@ -267,6 +273,7 @@ class YtImporter extends ApplicationV2 {
     goBtns.forEach(b => (b.disabled = true));
     cancelBtn.hidden = !isList;
     this.#busy = true;
+    this.#live = { box, cancelBtn };
     const ctl = (this.ctl = { cancelled: false });
     status.textContent = "";
     box.querySelector(".yta-title").textContent = "";   // second run: no stale title / playlist bar from the previous import
@@ -296,6 +303,7 @@ class YtImporter extends ApplicationV2 {
       if (err.noHelper) offerHelper(err);
     } finally {
       this.#busy = false;
+      this.#live = null;
       cancelBtn.hidden = true;
       form.elements.url.dispatchEvent(new Event("input"));
       // Window closed and reopened mid-import: the new form rendered with disabled buttons; re-enable it too.
